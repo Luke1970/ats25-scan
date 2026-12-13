@@ -1,0 +1,6 @@
+.pio/
+__pycache__/
+data/
+sdkconfig.ats25
+sdkconfig.ats25.old
+*.bin
