@@ -4,20 +4,24 @@ A small, remote-controllable **scan firmware for the ATS25 max-Decoder II**
 radio (ESP32 + Si4732 + ILI9341). It is installed **next to** the normal
 H-RADIO firmware, not instead of it, and you switch between the two.
 
-With it, a PC can tune the radio, measure signal strength (RSSI/SNR), read RDS
-and run band scans over **USB or Wi-Fi**. `tools/scanall.py` uses this to scan
+With it, a PC can tune the radio, measure signal strength (RSSI/SNR), read RDS,
+run band scans and **listen to the radio** over **USB or Wi-Fi**. `tools/scanall.py` uses this to scan
 FM (64–108 MHz), LW, MW and the shortwave broadcast bands, and writes a station
 list with name, band, frequency and channel number. FM names come from RDS.
 AM names come from the [EiBi](http://www.eibispace.de/) schedule.
+
+`tools/ats25gui.py` is a small desktop program to tune the radio remotely,
+keep presets, browse all EiBi broadcasts (search and filter, for example what
+is on air now for Europe) and listen over Wi-Fi.
 
 H-RADIO has no remote control (its web server only serves files), and that is
 why this project exists.
 
 > **Status:** hobby project, tested on one radio (a Jstvro ATS25 max-Decoder II
-> running H-RADIO 4.21 beta). Version 0.5 (USB, Wi-Fi, scanning, RDS) has been
-> tested on that radio. The status screen and the encoder button added in 0.6
-> have **not been tested on hardware yet**. Use at your own risk, and **make a
-> full flash backup first** (step 2).
+> running H-RADIO 4.21 beta). Version 0.7 has been tested on that radio: scanning,
+> RDS, FM/AM antenna switching, Wi-Fi control and the audio stream. The status
+> screen and the encoder button have **not been checked on the radio yet**. Use
+> at your own risk, and **make a full flash backup first** (step 2).
 
 ## How it works
 
@@ -56,9 +60,9 @@ measured findings:
 | I²C | SDA 21, SCL 22; Si4732 at address 0x63, reset on GPIO12 |
 | Display (ILI9341, SPI) | MISO 19, MOSI 23, SCLK 18, CS 15, DC 2, RST 4, backlight 14; touch CS 5 |
 | Encoder | A 17, B 16, switch 33 (active low) |
-| Antenna Hi-Z switch | **GPIO25 must be HIGH**, otherwise FM RSSI drops from ~45 to ~15 |
-| LNA | GPIO26 (kept low) |
-| Si4732 GPO1 | **must stay HIGH**: LOW cuts the antenna for both FM and AM |
+| Antenna switching | **FM:** GPIO25 HIGH and Si4732 GPO1 HIGH (RSSI ~15 → ~45). **AM (LW/MW/SW):** GPIO25 LOW and GPO1 LOW; otherwise RSSI is 0 on every AM frequency. The firmware sets this per mode. |
+| LNA | GPIO26: HIGH on AM (about +8–10 dB), LOW on FM |
+| Audio to the ESP32 | **GPIO32** (ADC1) carries the receiver audio; GPIO39 does not. Volume 40 gives the best level without clipping |
 | AM antenna capacitor | fixed at 1 (automatic antcap goes to the rail at 6143 and gives nothing) |
 
 ## Requirements
@@ -208,6 +212,38 @@ scan firmware, because H-RADIO writes to NVS itself:
 
 ## Usage
 
+### Remote control and listening (desktop program)
+
+```sh
+ATS25_HOST=192.168.1.30 python3 tools/ats25gui.py
+```
+
+This needs Python 3 with tkinter (Fedora: `python3-tkinter`), and mpv or ffplay
+to listen. It has the following parts:
+
+- **At the top:** type a frequency (`102.1` = FM in MHz, `6070` = AM in kHz),
+  step with `<<` and `>>`, and see RSSI, SNR, stereo and the RDS name live.
+- **Listen:** plays the Wi-Fi audio stream in mpv. Tick "20 kHz" for better FM
+  quality.
+- **Presets** (`~/.config/ats25/presets.json`): on first start, these are filled
+  from the newest `~/ats25-scan-*.csv`. You can add, rename and delete them;
+  double-click to tune.
+- **All stations (EiBi):** every entry of the EiBi schedule (needs `data/`,
+  see below). You can search and sort, and filter on "on air now", "aimed at
+  Europe", "broadcast only" and "in my scan". Double-click to tune.
+
+### Listening without the program
+
+The scan firmware serves the receiver audio as a WAV stream (16-bit mono) on
+port 8000:
+
+- `http://192.168.1.30:8000/` is a page with a player.
+- `mpv http://192.168.1.30:8000/audio.wav` plays the stream directly.
+- Options: `?rate=20000` (default 10000), `?gain=1-64` (default 8), `?pin=39`.
+
+The ESP32 ADC is noisy, so expect "good AM / phone" quality. Only one listener
+is served at a time; a new one takes over.
+
 ### Scanning all bands
 
 Download the EiBi schedule for the current season into `data/`. For example,
@@ -216,6 +252,7 @@ for winter 2026/27:
 ```sh
 mkdir -p data
 curl -o data/sked-b26.csv http://www.eibispace.de/dx/sked-b26.csv
+curl -o data/README.TXT http://www.eibispace.de/dx/README.TXT     # language names
 ```
 
 Then run the scan:
@@ -224,7 +261,10 @@ Then run the scan:
 ATS25_HOST=192.168.1.30 ~/ats25-venv/bin/python tools/scanall.py ~/scan.md
 ```
 
-This writes `~/scan.md` (a Markdown table) and `~/scan.csv`. Scanning all bands
+Add `--am` to scan LW/MW/SW only, or `--fm` to scan FM only.
+
+This writes `~/scan.md` (a Markdown table), `~/scan.csv` and the raw AM
+measurements in `~/scan-raw.txt`. Scanning all bands
 takes about 15 minutes. For AM and shortwave, put the radio near a window or
 outside, preferably in the evening, and away from PCs and switch-mode power
 supplies.
@@ -238,7 +278,9 @@ The scan works like this:
   per step).
 - A signal counts as a station when it is 6 dB above the band's median noise
   level with SNR ≥ 3. Its name comes from EiBi entries within ±2.5 kHz that are
-  on air at the current UTC time.
+  on air at the current UTC time. Broadcasts aimed at Europe are preferred, and
+  for LW/MW only European stations are used. The language is written out in
+  full (in Dutch).
 
 ### Commands
 
@@ -257,6 +299,7 @@ example `nc 192.168.1.30 2525`). `ats25.py term` gives an interactive prompt.
 | `i2cscan`, `info` | diagnostics |
 | `raw <nresp> <hex...>` | raw Si4732 command (AN332) |
 | `wifi off\|on\|ps0-2` | Wi-Fi off/on, power-save mode |
+| `audio [32\|39] [ms]` | `AUDIO pin n rate min max mean p-p`: measure the audio input |
 | `hradio` | select H-RADIO and reboot |
 | `help` | this list |
 
@@ -270,9 +313,11 @@ ones after 10 minutes.
 |---|---|
 | `src/main.c` | firmware: Si4732 driver, commands, Wi-Fi, TCP server, encoder button |
 | `src/display.c`, `display.h` | minimal ILI9341 driver for the status screen |
+| `src/audio.c`, `audio.h` | ADC sampling (DMA, 20 kHz) and the HTTP WAV stream |
 | `src/font.h` | 8×16 bitmap font, generated by `tools/mkfont.py` |
 | `tools/ats25.py` | flash/boot/NVS/Wi-Fi helper and command client |
 | `tools/scanall.py` | full band scan → station list |
+| `tools/ats25gui.py` | desktop program: remote control, presets, EiBi list, listening |
 | `tools/mkfont.py` | regenerates `src/font.h` (needs Pillow) |
 | `sdkconfig.defaults` | ESP-IDF settings (no Bluetooth, no NVS use by Wi-Fi) |
 

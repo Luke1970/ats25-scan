@@ -34,8 +34,9 @@
 #include "lwip/sockets.h"
 #include <errno.h>
 #include "display.h"
+#include "audio.h"
 
-#define VERSION   "0.6"
+#define VERSION   "0.7"
 
 #define PIN_SDA   21
 #define PIN_SCL   22
@@ -164,11 +165,16 @@ static int si_power_up(enum mode m)
 	si_set_prop(0x4000, volume);             /* RX_VOLUME */
 	si_set_prop(0x4001, 0);                  /* RX_HARD_MUTE: off */
 
-	/* H-RADIO's boot log for this model: "GPO1 = AM 1".  Measured: with the
-	 * Si4732's GPO1 low both FM and AM lose the antenna (RSSI ~15 -> ~0-15),
-	 * high (or not driven) both work.  Keep it high in both modes. */
+	/* Antenna routing, measured 2026-12-13 (max-Decoder II):
+	 *   FM: Si4732 GPO1 high and GPIO25 high (RSSI ~15 -> ~45);
+	 *   AM: GPO1 low and GPIO25 low (otherwise RSSI 0 on LW/MW/SW).
+	 * GPIO26 (LNA) high adds ~8-10 dB RSSI on AM; off for FM. */
+	int am = m == MODE_AM;
 	uint8_t ctl[2] = { 0x80, 0x02 };                        /* GPIO_CTL: GPO1 output */
-	uint8_t set[2] = { 0x81, 0x02 };                        /* GPIO_SET: GPO1 high */
+	uint8_t set[2] = { 0x81, am ? 0x00 : 0x02 };            /* GPIO_SET: GPO1 level */
+
+	gpio_set_level(PIN_HIZ, !am);
+	gpio_set_level(PIN_LNA, am);
 	si_cmd(ctl, 2, NULL, 0, 50);
 	si_cmd(set, 2, NULL, 0, 50);
 	return 0;
@@ -361,6 +367,14 @@ static void status_freq(void)
 		row(3, COL_TEXT, "FM  %u.%02u MHz", cur_freq / 100, cur_freq % 100);
 	else if (mode == MODE_AM)
 		row(3, COL_TEXT, "AM  %u kHz", cur_freq);
+}
+
+void audio_status(int on, int pin, int rate)
+{
+	if (on)
+		row(9, COL_GREEN, "Audio-stream: pin %d, %d Hz", pin, rate);
+	else
+		row(9, COL_DIM, "%s", "");
 }
 
 static void status_signal(int rssi, int snr)
@@ -575,6 +589,8 @@ static void help(void)
 	out("HELP vol <0-63> | mute <0|1> | pin <n> <0|1|z> | i2cscan | info");
 	out("HELP wifi off|on|ps0-2      Wi-Fi off/on, power save mode");
 	out("HELP raw <nresp> <hex..>     raw Si4732 command");
+	out("HELP audio [32|39] [ms]      measure the audio input (raw ADC min/max/mean)");
+	out("HELP                         stream: http://<ip>:8000/ (WAV, ?pin=&rate=&gain=)");
 	out("HELP hradio                  switch back to H-RADIO (app0) and reboot");
 }
 
@@ -641,6 +657,18 @@ static void handle(char *line)
 			out("OK wifi ps %d", esp_wifi_set_ps((wifi_ps_type_t)atoi(argv[1] + 2)));
 		else
 			out("ERR wifi off|on|ps0|ps1|ps2");
+	} else if (!strcmp(c, "audio")) {
+		struct audio_stats st;
+		int pin = argc >= 2 ? atoi(argv[1]) : 32, ms = argc >= 3 ? atoi(argv[2]) : 500;
+		int r = (pin == 32 || pin == 39) ? audio_measure(pin, ms > 0 && ms <= 5000 ? ms : 500, &st) : -1;
+
+		if (r == -2)
+			out("ERR audio busy (stream running)");
+		else if (r < 0)
+			out("ERR audio pin 32 or 39");
+		else
+			out("AUDIO pin %d n %d rate %d min %d max %d mean %d p-p %d", pin, st.n, st.rate,
+			    st.min, st.max, st.mean, st.max - st.min);
 	} else if (!strcmp(c, "hradio")) {
 		cmd_hradio();
 	} else {
@@ -861,6 +889,7 @@ static void wifi_start(void)
 	esp_wifi_start();
 	wifi_on = 1;
 	xTaskCreate(tcp_task, "tcp", 6144, NULL, 5, NULL);
+	audio_init(1);
 }
 
 void app_main(void)
@@ -916,6 +945,8 @@ void app_main(void)
 	}
 	lock = xSemaphoreCreateMutex();
 	wifi_start();
+	if (!wifi_on)
+		audio_init(0);              /* "audio" command still works over USB */
 	xTaskCreate(button_task, "button", 3072, NULL, 4, NULL);
 	status_freq();
 

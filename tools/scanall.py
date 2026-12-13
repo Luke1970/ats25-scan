@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """scanall.py - scan all bands with the ATS25 scan firmware and list the stations.
 
-  ATS25_HOST=192.168.1.30 scanall.py [OUTPUT.md]
+  ATS25_HOST=192.168.1.30 scanall.py [--am|--fm] [OUTPUT.md]   (--am: AM only, --fm: FM only)
 
 FM 64-108 MHz (50 kHz steps, RDS for every signal found), LW, MW and the
 shortwave broadcast bands (AM).  AM signals are named from the EiBi schedule
@@ -75,23 +75,84 @@ def load_eibi():
     return sched
 
 
+NL_LANG = {  # Dutch names for the common EiBi language codes
+    "A": "Arabisch", "B": "Portugees (BR)", "BE": "Bengaals", "BU": "Bulgaars", "C": "Chinees",
+    "CA": "Kantonees", "CZ": "Tsjechisch", "D": "Duits", "DN": "Deens", "E": "Engels",
+    "EO": "Esperanto", "F": "Frans", "FI": "Fins", "FA": "Farsi", "GR": "Grieks",
+    "HB": "Hebreeuws", "HI": "Hindi", "HR": "Kroatisch", "HU": "Hongaars", "I": "Italiaans",
+    "IN": "Indonesisch", "J": "Japans", "K": "Koreaans", "KU": "Koerdisch", "L": "Latijn",
+    "M": "Mandarijn", "NL": "Nederlands", "NO": "Noors", "P": "Portugees", "PO": "Pools",
+    "PS": "Pasjtoe", "R": "Russisch", "RO": "Roemeens", "S": "Spaans", "SR": "Servisch",
+    "SK": "Slowaaks", "SW": "Zweeds", "T": "Thai", "TB": "Tibetaans", "TU": "Turks",
+    "UK": "Oekraïens", "UR": "Urdu", "VN": "Vietnamees", "BY": "Wit-Russisch",
+    "-MX": "muziek", "-TS": "tijdsignaal", "-CW": "morse", "-TY": "digitaal", "-EC": "lege draaggolf",
+}
+
+
+def load_languages():
+    """EiBi language codes -> names, from data/README.TXT (section I)."""
+    names = {}
+    path = os.path.join(HERE, "..", "data", "README.TXT")
+    if os.path.exists(path):
+        inside = False
+        for line in open(path, encoding="latin-1"):
+            if line.strip().startswith("I) Language codes"):
+                inside = True
+            elif line.strip().startswith("II) Country codes"):
+                if inside and names:
+                    break
+            elif inside:
+                p = line.split(None, 1)
+                if len(p) == 2 and p[0].replace("-", "").isalnum() and p[0].upper() == p[0]:
+                    names[p[0]] = p[1].split("(")[0].split("[")[0].split(":")[0].strip()
+    names.update(NL_LANG)
+    return names
+
+
+LANG = {}
+
+
+def lang_text(codes):
+    out = []
+    for c in codes.split(","):
+        c = c.strip()
+        if c:
+            out.append(LANG.get(c, c))
+    return "/".join(dict.fromkeys(out))
+
+
 def on_air(t0, t1, now):
     return t0 <= now < t1 if t0 <= t1 else now >= t0 or now < t1
 
 
-def eibi_names(sched, khz, now, tol=2.5):
-    hits = [s for s in sched if abs(s[0] - khz) <= tol and on_air(s[1], s[2], now)]
-    hits.sort(key=lambda s: abs(s[0] - khz))
+# LW/MW ground wave and night-time sky wave: only European (and nearby) stations
+# are plausible; EiBi otherwise suggests far-away stations on the same channel.
+EUROPE = set("""ALB AND AUT BEL BIH BLR BUL CVA CYP CZE D DNK E EST F FIN FRO G GIB GRC
+HNG HOL HRV I IRL ISL LTU LUX LVA MCO MDA MKD MLT MNE NOR POL POR ROU RUS S SMR SRB SUI
+SVK SVN TUR UKR ALG MRC TUN LBY EGY""".split())
+
+
+EU_TARGETS = {"Eu", "WEu", "NEu", "SEu", "CEu", "EEu"} | EUROPE
+
+
+def eibi_names(sched, khz, now, tol=2.5, europe_only=False):
+    hits = [s for s in sched if abs(s[0] - khz) <= tol and on_air(s[1], s[2], now)
+            and (not europe_only or s[4] in EUROPE)]
+    # nearest first; on equal distance, broadcasts aimed at Europe first
+    hits.sort(key=lambda s: (abs(s[0] - khz), s[7] not in EU_TARGETS))
     names = []
     for s in hits:
-        n = f"{s[4]} ({s[3]}{', ' + s[5] if s[5] else ''})"
+        n = f"{s[5]} ({s[4]}{', ' + lang_text(s[6]) if s[6] else ''})"
         if n not in names:
             names.append(n)
     return names
 
 
 def main():
-    outfile = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    only_am = "--am" in sys.argv
+    only_fm = "--fm" in sys.argv
+    outfile = args[0] if args else os.path.expanduser(
         "~/ats25-scan-" + datetime.datetime.now().strftime("%Y%m%d-%H%M") + ".md")
     link = ats25.Link()
     start = datetime.datetime.now(datetime.timezone.utc)
@@ -101,7 +162,10 @@ def main():
     # ---------------- FM
     log("FM 64-108 MHz ...")
     link.cmd("fm", show=False)
-    rows = scan(link, 6400, 10800, 5, 40)
+    # FM antenna routing (firmware 0.6 does this itself; needed for 0.5)
+    for c in ("raw 1 80 02", "raw 1 81 02", "pin 25 1", "pin 26 0"):
+        link.cmd(c, show=False)
+    rows = [] if only_am else scan(link, 6400, 10800, 5, 40)
     for f, rssi, snr, mult, st, off in peaks(rows, 22, 5, 15):
         link.cmd(f"t {f}", show=False)
         rds = link.cmd("rds 6000", timeout=12, show=False)[-1].split(None, 5)
@@ -121,21 +185,31 @@ def main():
 
     # ---------------- AM
     sched = load_eibi()
+    LANG.update(load_languages())
+    raw = open(outfile.rsplit(".", 1)[0] + "-raw.txt", "w")
     link.cmd("am", show=False)
-    for band, f0, f1, step in AM_BANDS:
+    # AM antenna routing (firmware 0.6 does this itself; needed for 0.5)
+    for c in ("raw 1 80 02", "raw 1 81 00", "pin 25 0", "pin 26 1"):
+        link.cmd(c, show=False)
+    for band, f0, f1, step in ([] if only_fm else AM_BANDS):
         log(f"{band} {f0}-{f1} kHz ...")
         rows = scan(link, f0, f1, step, 250)
         if not rows:
             continue
+        for r in rows:
+            raw.write(f"{band} {r[0]} {r[1]} {r[2]}\n")
         floor = statistics.median(r[1] for r in rows)
-        for f, rssi, snr in peaks(rows, int(floor) + 6, 3, step):
-            names = eibi_names(sched, f, now)
+        for f, rssi, snr in peaks(rows, int(floor) + 3, 3, step):
+            names = eibi_names(sched, f, now, europe_only=band in ("LW", "MW"))
             name = names[0] if names else "onbekend"
             remark = ("ook: " + "; ".join(names[1:3])) if len(names) > 1 else ""
             found.append((band, f"{f} kHz", rssi, snr, name, remark))
             log(f"  {f} kHz rssi {rssi} snr {snr} {name}")
 
     link.cmd("fm", show=False)
+    for c in ("raw 1 80 02", "raw 1 81 02", "pin 25 1", "pin 26 0"):
+        link.cmd(c, show=False)
+    raw.close()
     # ---------------- report
     stamp = start.astimezone().strftime("%d-%m-%Y %H:%M")
     with open(outfile, "w") as fh:

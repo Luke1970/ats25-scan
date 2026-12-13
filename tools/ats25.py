@@ -38,7 +38,7 @@ APP1 = 0x1F0000
 APP1_SIZE = 0x1E0000
 WCFG = 0x1DF000                     # Wi-Fi block: last 4 KB of app1 (offset in the slot)
 NVS, NVS_SIZE = 0x9000, 0x5000
-FINAL = ("OK", "ERR", "END", "Q ", "RDS ", "I2C", "ABORT", "INFO mode=", "RAW")
+FINAL = ("OK", "ERR", "END", "Q ", "RDS ", "I2C", "ABORT", "INFO mode=", "RAW", "AUDIO")
 
 
 def esptool(*args):
