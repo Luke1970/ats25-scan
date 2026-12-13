@@ -3,7 +3,8 @@
 
   ATS25_HOST=192.168.1.30 ats25gui.py
 
-Tune by frequency, step up/down, see RSSI/SNR/RDS live, keep a preset list,
+Tune by frequency, step up/down, choose FM/AM/LSB/USB, bandwidth, gain (AGC or
+fixed attenuation) and LNA, see RSSI/SNR/RDS live, keep a preset list,
 browse the broadcasts that are on air now for Europe (EiBi schedule), and
 listen to the radio over Wi-Fi (audio stream played with mpv, or ffplay).
 
@@ -96,6 +97,45 @@ class Radio:
 
 # ------------------------------------------------------------------ helpers
 
+MODES = ("FM", "AM", "LSB", "USB")
+BW = {"FM": ["auto", "40", "60", "84", "110"], "AM": ["1", "1.8", "2", "2.5", "3", "4", "6"],
+      "LSB": ["0.5", "1", "1.2", "2.2", "3", "4"], "USB": ["0.5", "1", "1.2", "2.2", "3", "4"]}
+STEPS = {"auto": None, "10 Hz": 0.01, "100 Hz": 0.1, "500 Hz": 0.5, "1 kHz": 1, "5 kHz": 5, "9 kHz": 9,
+         "10 kHz": 10, "50 kHz": 50, "100 kHz": 100}
+
+
+def parse_khz(text):
+    """'102.1' / '102,1 MHz' -> 102100.0 (FM); '6070' -> 6070.0; '7074.5' -> 7074.5 (kHz)."""
+    t = text.strip().lower().replace(",", ".")
+    mhz = "mhz" in t
+    t = t.replace("mhz", "").replace("khz", "").strip()
+    v = float(t)
+    if mhz or v < 200:
+        v *= 1000
+    if 64000 <= v <= 108000 or 149 <= v <= 30000:
+        return v
+    raise ValueError("149-30000 kHz of 64-108 MHz")
+
+
+def is_fm(khz):
+    return 64000 <= khz <= 108000
+
+
+def fmt_khz(mode, khz):
+    if mode == "FM":
+        return f"{khz / 1000:.2f} MHz"
+    if mode in ("LSB", "USB"):
+        return f"{khz:.2f} kHz {mode}"
+    return f"{khz:g} kHz"
+
+
+def preset_tuning(p):
+    """(mode, kHz) of a preset; old presets have band FM (10 kHz units) or AM (kHz)."""
+    if "khz" in p:
+        return p["band"], p["khz"]
+    return p["band"], p["freq"] * 10 if p["band"] == "FM" else p["freq"]
+
+
 def parse_freq(text):
     """'102.1' or '102,1 MHz' -> ('FM', 10210); '6070' or '6070 kHz' -> ('AM', 6070)."""
     t = text.strip().lower().replace(",", ".").replace("mhz", "").replace("khz", "").strip()
@@ -149,15 +189,16 @@ class App:
     def __init__(self, root):
         self.root = root
         self.radio = Radio()
-        self.band, self.freq = "FM", 10000
+        self.mode, self.khz = "FM", 100000.0
+        self.has_ssb = True
         self.player = None
         self.presets = load_presets()
         self.sched = scanall.load_eibi()
         scanall.LANG.update(scanall.load_languages())
-        self.found = {p["freq"] for p in self.presets if p["band"] == "AM"}
+        self.found = {preset_tuning(p)[1] for p in self.presets if preset_tuning(p)[0] != "FM"}
 
         root.title(f"ATS25 - {HOST}")
-        root.geometry("900x620")
+        root.geometry("1000x660")
         top = ttk.Frame(root, padding=8)
         top.pack(fill="x")
 
@@ -193,8 +234,51 @@ class App:
         s.bind("<ButtonRelease-1>", lambda _e: self.radio.send(f"vol {self.vol.get()}"))
         self.vol_lbl = ttk.Label(vol, text="40", width=3)
         self.vol_lbl.pack(side="left")
+        ttk.Label(vol, text="Stap:").pack(side="left", padx=(16, 2))
+        self.step_var = tk.StringVar(value="auto")
+        ttk.Combobox(vol, textvariable=self.step_var, values=list(STEPS), width=8,
+                     state="readonly").pack(side="left")
         self.status = ttk.Label(vol, text="verbinden...", foreground="gray")
         self.status.pack(side="right")
+        self.bat_lbl = ttk.Label(vol, text="")
+        self.bat_lbl.pack(side="right", padx=8)
+
+        pw = ttk.Frame(root, padding=(8, 2))
+        pw.pack(fill="x")
+        ttk.Button(pw, text="Aan", command=lambda: self.power("wake")).pack(side="left")
+        ttk.Button(pw, text="Stand-by", command=lambda: self.power("standby")).pack(side="left", padx=4)
+        ttk.Button(pw, text="Slapen", command=lambda: self.power("sleep")).pack(side="left")
+        ttk.Label(pw, text="stand-by: wifi blijft aan, 'Aan' of afstemmen maakt wakker · "
+                  "slapen: zuiniger, alleen de draaiknop maakt wakker", foreground="gray").pack(side="left", padx=8)
+
+        rx = ttk.Frame(root, padding=(8, 2))
+        rx.pack(fill="x")
+        ttk.Label(rx, text="Modulatie:").pack(side="left")
+        self.mode_var = tk.StringVar(value="FM")
+        self.mode_btns = {}
+        for m in MODES:
+            b = ttk.Radiobutton(rx, text=m, value=m, variable=self.mode_var,
+                                command=lambda m=m: self.set_mode(m))
+            b.pack(side="left", padx=2)
+            self.mode_btns[m] = b
+        ttk.Label(rx, text="Bandbreedte (kHz):").pack(side="left", padx=(16, 2))
+        self.bw_var = tk.StringVar()
+        self.bw_box = ttk.Combobox(rx, textvariable=self.bw_var, values=BW["FM"], width=5, state="readonly")
+        self.bw_box.pack(side="left")
+        self.bw_box.bind("<<ComboboxSelected>>", lambda _e: self.radio.send(f"bw {self.bw_var.get()}", "bw"))
+        ttk.Label(rx, text="Verzwakking:").pack(side="left", padx=(16, 2))
+        self.att_var = tk.StringVar(value="auto")
+        a = ttk.Combobox(rx, textvariable=self.att_var, values=["auto"] + [str(i) for i in range(38)],
+                         width=5, state="readonly")
+        a.pack(side="left")
+        a.bind("<<ComboboxSelected>>", lambda _e: self.radio.send(f"att {self.att_var.get()}", "att"))
+        ttk.Label(rx, text="(auto = AGC, 0 = max. versterking)", foreground="gray").pack(side="left", padx=2)
+        ttk.Label(rx, text="LNA:").pack(side="left", padx=(16, 2))
+        self.lna_var = tk.StringVar(value="auto")
+        n = ttk.Combobox(rx, textvariable=self.lna_var, values=["auto", "aan", "uit"], width=5, state="readonly")
+        n.pack(side="left")
+        n.bind("<<ComboboxSelected>>", lambda _e: self.radio.send(
+            "lna " + {"aan": "1", "uit": "0"}.get(self.lna_var.get(), "auto"), "lna"))
 
         nb = ttk.Notebook(root)
         nb.pack(fill="both", expand=True, padx=8, pady=8)
@@ -203,6 +287,7 @@ class App:
 
         self.radio.send("info", "info")
         self.radio.send(f"vol {self.vol.get()}")
+        self.radio.send("bat", "bat")
         root.after(100, self.poll_results)
         root.after(1500, self.poll_signal)
         root.after(60000, self.refresh_eibi_timer)
@@ -309,38 +394,68 @@ class App:
         self.root.after(60000, self.refresh_eibi_timer)
 
     # ---- tuning
-    def tune(self, band, f):
-        if band != self.band:
-            self.radio.send(band.lower(), "mode")
-            self.radio.send(f"vol {self.vol.get()}")
-        self.band, self.freq = band, f
-        self.now_lbl.config(text=fmt_freq(band, f))
+    def tune(self, mode, khz):
+        """Tune; the firmware switches FM/AM itself when the frequency needs it."""
+        if is_fm(khz):
+            mode = "FM"
+        elif mode == "FM":
+            mode = "AM"
+        self.standby = False                    # tuning wakes the radio
+        changed = mode != self.mode
+        if changed:
+            self.radio.send(mode.lower(), "mode", timeout=15)
+        self.mode, self.khz = mode, round(khz, 3)
+        self.mode_var.set(mode)
+        self.show_freq()
         self.rds_lbl.config(text="")
-        self.freq_var.set(f"{f / 100:.2f}" if band == "FM" else str(f))
-        self.radio.send(f"t {f}", "q")
-        if band == "FM":
+        self.radio.send(f"f {self.khz:g}", "q")
+        if changed:
+            self.radio.send("info", "info")     # after tuning, so it reports the new frequency
+        if mode == "FM":
             self.radio.send("rds 4000", "rds", timeout=10)
         if self.player and self.hifi.get() != self.player_hifi:
             self.start_player()
 
+    def show_freq(self):
+        self.now_lbl.config(text="stand-by" if getattr(self, "standby", False) else fmt_khz(self.mode, self.khz))
+        if self.mode == "FM":
+            self.freq_var.set(f"{self.khz / 1000:.2f}")
+        else:
+            self.freq_var.set(f"{self.khz:g}")
+        self.bw_box.config(values=BW[self.mode])
+
+    def set_mode(self, mode):
+        if mode == self.mode:
+            return
+        if mode == "FM":
+            khz = 100000.0
+        elif self.mode == "FM":
+            khz = 7100.0 if mode in ("LSB", "USB") else 999.0
+        else:
+            khz = self.khz
+        self.radio.send(mode.lower(), "mode", timeout=15)
+        self.mode = mode
+        self.tune(mode, khz)
+        self.radio.send("info", "info")
+
     def tune_text(self):
         try:
-            self.tune(*parse_freq(self.freq_var.get()))
+            self.tune(self.mode, parse_khz(self.freq_var.get()))
         except ValueError as e:
             messagebox.showerror("Frequentie", f"Ongeldige frequentie: {e}")
 
     def step(self, d):
-        if self.band == "FM":
-            self.tune("FM", min(10800, max(6400, self.freq + 5 * d)))
-        else:
-            st = 9 if 522 <= self.freq <= 1710 else 5
-            self.tune("AM", min(30000, max(149, self.freq + st * d)))
+        st = STEPS.get(self.step_var.get())
+        if st is None:                  # auto
+            st = 50 if self.mode == "FM" else 1 if self.mode in ("LSB", "USB") else \
+                9 if 522 <= self.khz <= 1710 else 5
+        lo, hi = (64000, 108000) if self.mode == "FM" else (149, 30000)
+        self.tune(self.mode, min(hi, max(lo, self.khz + st * d)))
 
     def tune_preset(self):
         sel = self.ptree.selection()
         if sel:
-            p = self.presets[int(sel[0])]
-            self.tune(p["band"], p["freq"])
+            self.tune(*preset_tuning(self.presets[int(sel[0])]))
 
     def tune_eibi(self):
         sel = self.etree.selection()
@@ -350,16 +465,24 @@ class App:
             if khz < 149:
                 messagebox.showinfo("Afstemmen", "Onder 149 kHz kan de Si4732 niet ontvangen.")
                 return
-            self.tune("AM", int(round(khz)))
+            self.tune(self.mode if self.mode in ("LSB", "USB") else "AM", khz)
             self.rds_lbl.config(text=f"{v[1]} ({v[2]})")
 
     # ---- presets
+    def fill_presets(self):
+        self.ptree.delete(*self.ptree.get_children())
+        for i, p in enumerate(self.presets):
+            mode, khz = preset_tuning(p)
+            self.ptree.insert("", "end", iid=str(i),
+                              values=(p["name"], p.get("group", mode), fmt_khz(mode, khz), p.get("note", "")))
+
     def add_preset(self):
         name = simpledialog.askstring("Toevoegen", "Naam:", initialvalue=self.rds_lbl.cget("text").strip()
-                                      or fmt_freq(self.band, self.freq), parent=self.root)
+                                      or fmt_khz(self.mode, self.khz), parent=self.root)
         if name:
-            self.presets.append({"name": name, "band": self.band, "freq": self.freq,
-                                 "group": self.band, "note": ""})
+            freq = int(round(self.khz / 10)) if self.mode == "FM" else int(round(self.khz))
+            self.presets.append({"name": name, "band": self.mode, "freq": freq, "khz": self.khz,
+                                 "group": self.mode, "note": ""})
             save_presets(self.presets)
             self.fill_presets()
 
@@ -380,10 +503,25 @@ class App:
             save_presets(self.presets)
             self.fill_presets()
 
+    # ---- power
+    def power(self, what):
+        if what == "sleep" and not messagebox.askokcancel(
+                "Slapen", "Alleen de draaiknop op de radio maakt hem weer wakker. Doorgaan?"):
+            return
+        self.stop_player()
+        self.radio.send(what, what, timeout=15)
+        if what == "wake":
+            self.radio.send("info", "info")
+        self.standby = what != "wake"
+        self.now_lbl.config(text={"standby": "stand-by", "sleep": "slaapt"}.get(what, self.now_lbl.cget("text")))
+
     # ---- radio replies
     def poll_signal(self):
-        if not self.radio.busy():
+        self.poll_n = getattr(self, "poll_n", 0) + 1
+        if not self.radio.busy() and not getattr(self, "standby", False):
             self.radio.send("q", "q")
+        if not self.radio.busy() and self.poll_n % 20 == 1:
+            self.radio.send("bat", "bat")       # every 30 s
         self.root.after(1500, self.poll_signal)
 
     def poll_results(self):
@@ -401,6 +539,15 @@ class App:
             self.status.config(text="geen verbinding: " + last, foreground="red")
             return
         self.status.config(text="verbonden", foreground="dark green")
+        for ln in lines:
+            if ln.startswith("INFO bat="):
+                info = dict(kv.partition("=")[::2] for kv in ln.split()[1:])
+                self.standby = info.get("standby") == "1"
+                if self.standby:
+                    self.now_lbl.config(text="stand-by")
+            if ln.startswith("OK bat "):
+                p = ln.split()
+                self.bat_lbl.config(text=f"accu {p[2]} V (ca. {p[4]})")
         if last.startswith("Q "):
             p = last.split()
             txt = f"RSSI {p[2]:>3} dBuV  SNR {p[3]:>2} dB"
@@ -412,16 +559,31 @@ class App:
             if ps and set(ps) != {"?"}:
                 self.rds_lbl.config(text=ps)
         elif last.startswith("INFO mode="):
-            for kv in last.split()[1:]:
-                k, _, v = kv.partition("=")
-                if k == "mode" and v in ("FM", "AM"):
-                    self.band = v
-                elif k == "freq":
-                    self.freq = int(v)
-                elif k == "vol":
-                    self.vol.set(int(v))
-                    self.vol_lbl.config(text=v)
-            self.now_lbl.config(text=fmt_freq(self.band, self.freq))
+            info = dict(kv.partition("=")[::2] for kv in last.split()[1:])
+            mode = info.get("mode", "").upper()
+            if mode in MODES:
+                self.mode = mode
+                self.mode_var.set(mode)
+            freq = int(info.get("freq", 0))
+            bfo = int(info.get("bfo", 0))
+            if freq:
+                self.khz = freq * 10.0 if self.mode == "FM" else \
+                    freq + (bfo / 1000 if self.mode in ("LSB", "USB") else 0)
+            if "vol" in info:
+                self.vol.set(int(info["vol"]))
+                self.vol_lbl.config(text=info["vol"])
+            if "bw" in info:
+                bw = int(info["bw"])
+                self.bw_var.set(f"{bw / 10:g}" if bw else ("auto" if self.mode == "FM" else ""))
+            if "att" in info:
+                self.att_var.set("auto" if int(info["att"]) < 0 else info["att"])
+            if "lna" in info:
+                self.lna_var.set({"-1": "auto", "1": "aan", "0": "uit"}.get(info["lna"], "auto"))
+            if "ssb" in info:
+                self.has_ssb = info["ssb"] == "yes"
+                for m in ("LSB", "USB"):
+                    self.mode_btns[m].state(["!disabled"] if self.has_ssb else ["disabled"])
+            self.show_freq()
         elif last.startswith("ERR"):
             self.status.config(text=last, foreground="red")
 

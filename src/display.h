@@ -18,3 +18,4 @@ void disp_init(void);
 void disp_fill(int x, int y, int w, int h, uint16_t color);
 int disp_text(int x, int y, const char *s, uint16_t fg, uint16_t bg, int scale);
 void disp_line(int row, const char *s, uint16_t fg, uint16_t bg);
+void disp_power(int on);

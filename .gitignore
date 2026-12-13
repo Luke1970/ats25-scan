@@ -4,3 +4,4 @@ data/
 sdkconfig.ats25
 sdkconfig.ats25.old
 *.bin
+src/ssb_patch.h

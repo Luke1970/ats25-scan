@@ -134,3 +134,19 @@ void disp_init(void)
 	cmd(0x29, NULL, 0);                     /* DISPON */
 	disp_fill(0, 0, DISP_W, DISP_H, COL_BG);
 }
+
+/* Display off and into sleep mode (on = 0), or awake and on again. */
+void disp_power(int on)
+{
+	if (!ok)
+		return;
+	if (on) {
+		cmd(0x11, NULL, 0);             /* SLPOUT */
+		vTaskDelay(pdMS_TO_TICKS(120));
+		cmd(0x29, NULL, 0);             /* DISPON */
+	} else {
+		cmd(0x28, NULL, 0);             /* DISPOFF */
+		cmd(0x10, NULL, 0);             /* SLPIN */
+		vTaskDelay(pdMS_TO_TICKS(5));
+	}
+}

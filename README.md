@@ -5,7 +5,10 @@ radio (ESP32 + Si4732 + ILI9341). It is installed **next to** the normal
 H-RADIO firmware, not instead of it, and you switch between the two.
 
 With it, a PC can tune the radio, measure signal strength (RSSI/SNR), read RDS,
-run band scans and **listen to the radio** over **USB or Wi-Fi**. `tools/scanall.py` uses this to scan
+run band scans and **listen to the radio** over **USB or Wi-Fi**. It can also be
+controlled from a **web page or plain URLs** (frequency, AM/FM/LSB/USB,
+bandwidth, gain/AGC, LNA, volume, BFO), use **H-RADIO's preset list**, show the
+**battery voltage**, and go to **standby** or **sleep** remotely. `tools/scanall.py` uses this to scan
 FM (64–108 MHz), LW, MW and the shortwave broadcast bands, and writes a station
 list with name, band, frequency and channel number. FM names come from RDS.
 AM names come from the [EiBi](http://www.eibispace.de/) schedule.
@@ -18,10 +21,11 @@ H-RADIO has no remote control (its web server only serves files), and that is
 why this project exists.
 
 > **Status:** hobby project, tested on one radio (a Jstvro ATS25 max-Decoder II
-> running H-RADIO 4.21 beta). Version 0.7 has been tested on that radio: scanning,
-> RDS, FM/AM antenna switching, Wi-Fi control and the audio stream. The status
-> screen and the encoder button have **not been checked on the radio yet**. Use
-> at your own risk, and **make a full flash backup first** (step 2).
+> running H-RADIO 4.21 beta). Tested on that radio: scanning, RDS, FM/AM antenna
+> switching, Wi-Fi control, the audio stream, the encoder button (0.7), the
+> URL control with SSB (0.8), presets, battery, standby and sleep with the
+> backlight off and waking with the knob (0.9). Use at your own risk, and **make a full flash
+> backup first** (step 2).
 
 ## How it works
 
@@ -58,12 +62,14 @@ measured findings:
 | Function | Pin / setting |
 |---|---|
 | I²C | SDA 21, SCL 22; Si4732 at address 0x63, reset on GPIO12 |
-| Display (ILI9341, SPI) | MISO 19, MOSI 23, SCLK 18, CS 15, DC 2, RST 4, backlight 14; touch CS 5 |
+| Display (ILI9341, SPI) | MISO 19, MOSI 23, SCLK 18, CS 15, DC 2, RST 4, backlight 14 (**active low**: LOW = on); touch CS 5 |
 | Encoder | A 17, B 16, switch 33 (active low) |
 | Antenna switching | **FM:** GPIO25 HIGH and Si4732 GPO1 HIGH (RSSI ~15 → ~45). **AM (LW/MW/SW):** GPIO25 LOW and GPO1 LOW; otherwise RSSI is 0 on every AM frequency. The firmware sets this per mode. |
 | LNA | GPIO26: HIGH on AM (about +8–10 dB), LOW on FM |
+| Battery | GPIO35, divider 1:2 (4.1 V on USB power measured as 2048 mV at the pin); GPIO36 = charger input (about 1.95 V on USB, meaning unclear) |
 | Audio to the ESP32 | **GPIO32** (ADC1) carries the receiver audio; GPIO39 does not. Volume 40 gives the best level without clipping |
 | AM antenna capacitor | fixed at 1 (automatic antcap goes to the rail at 6143 and gives nothing) |
+| SSB | Si4732 with the SSB patch: after the patch, POWER_UP sets the ERR bit but the receiver runs. `SSB_BFO` +200 lowers the received frequency by 200 Hz (measured with a 846 kHz carrier) |
 
 ## Requirements
 
@@ -139,8 +145,16 @@ firmware slots, and ats25-scan does not fit there.
 ### 4. Build the firmware
 
 ```sh
+tools/get-ssb-patch.sh      # optional: LSB/USB support, see below
 ~/ats25-venv/bin/pio run
 ```
+
+SSB on the Si4732 needs a firmware patch that is loaded into the chip at
+power-up. That patch is **not part of this project** and is not covered by its
+licence: it was published by Vadim Afonkin and converted to C by PU2CLR in his
+[SI4735 library](https://github.com/pu2clr/SI4735), who asks that it is not
+used commercially. `tools/get-ssb-patch.sh` downloads it into `src/ssb_patch.h`
+(ignored by git). Without it the firmware builds without LSB/USB.
 
 The first build downloads ESP-IDF and the toolchain (about 1–2 GB, several
 minutes). The result is `.pio/build/ats25/firmware.bin`.
@@ -221,8 +235,13 @@ ATS25_HOST=192.168.1.30 python3 tools/ats25gui.py
 This needs Python 3 with tkinter (Fedora: `python3-tkinter`), and mpv or ffplay
 to listen. It has the following parts:
 
-- **At the top:** type a frequency (`102.1` = FM in MHz, `6070` = AM in kHz),
-  step with `<<` and `>>`, and see RSSI, SNR, stereo and the RDS name live.
+- **At the top:** type a frequency (`102.1` = FM in MHz, `6070` = AM in kHz,
+  `7074.5` = kHz with 500 Hz for SSB), step with `<<` and `>>` (step size
+  10 Hz – 100 kHz, or "auto"), and see RSSI, SNR, stereo and the RDS name live.
+- **Power:** On / Standby / Sleep buttons, and the battery voltage.
+- **Reception:** modulation FM/AM/LSB/USB, bandwidth, attenuation ("auto" =
+  AGC, 0 = maximum gain) and LNA (auto/on/off). LSB/USB need the SSB patch
+  (step 4); without it those buttons are greyed out.
 - **Listen:** plays the Wi-Fi audio stream in mpv. Tick "20 kHz" for better FM
   quality.
 - **Presets** (`~/.config/ats25/presets.json`): on first start, these are filled
@@ -231,6 +250,65 @@ to listen. It has the following parts:
 - **All stations (EiBi):** every entry of the EiBi schedule (needs `data/`,
   see below). You can search and sort, and filter on "on air now", "aimed at
   Europe", "broadcast only" and "in my scan". Double-click to tune.
+
+### Web page and URL control
+
+The scan firmware has a control page on port 80: `http://192.168.1.30/`. It
+has frequency entry and step buttons (10 Hz – 100 kHz), FM/AM/LSB/USB,
+bandwidth, gain (AGC or fixed attenuation), LNA, volume, BFO and an audio
+player.
+
+Every setting can also be given in a URL, so links and scripts work too
+(`curl`, Home Assistant, a bookmark):
+
+```
+http://192.168.1.30/set?f=6070                 AM, 6070 kHz (mode follows the frequency)
+http://192.168.1.30/set?f=102.1                FM, 102.1 MHz (below 200 = MHz)
+http://192.168.1.30/set?mode=usb&f=14205.5     USB, 14205.5 kHz (sub-kHz part via the BFO)
+http://192.168.1.30/set?f=846&bw=2.5&att=auto&lna=1&vol=40
+http://192.168.1.30/set?p=CRI-RU-6040          H-RADIO preset by name (or number: p=12)
+http://192.168.1.30/presets                    the preset list (JSON)
+http://192.168.1.30/status                     JSON: mode, khz, rssi, snr, stereo, bw, att, lna, vol, bfo,
+                                               preset, standby, bat (V), bat_pct, charger
+http://192.168.1.30/standby                    receiver, display and LNA off; Wi-Fi stays on
+http://192.168.1.30/wake                       back on (any /set does this too)
+http://192.168.1.30/sleep                      deep sleep; only the encoder knob wakes it
+http://192.168.1.30/cmd?c=rds+3000             any command below, plain-text answer
+```
+
+| Parameter | Values |
+|---|---|
+| `f` | frequency in kHz (`846`, `6070`, `7074.5`), or MHz below 200 (`102.1`); switches between FM and AM as needed |
+| `mode` | `fm`, `am`, `lsb`, `usb` (applied before `f`) |
+| `bw` | bandwidth in kHz, nearest filter: AM 1, 1.8, 2, 2.5, 3, 4, 6 · SSB 0.5, 1, 1.2, 2.2, 3, 4 · FM `auto`, 40, 60, 84, 110 |
+| `att` | `auto` (AGC) or a fixed attenuation, 0 = maximum gain … 37 (FM 26) |
+| `lna` | `1`/`0` antenna amplifier (GPIO26), `auto` = on for AM/SSB, off for FM |
+| `vol` | 0–63 (40 is best for the stream) |
+| `mute` | `1`/`0` |
+| `bfo` | SSB fine tuning in Hz (−16000 … 16000) |
+| `p` | H-RADIO preset, by name (case-insensitive) or number |
+
+`/set` answers with the same JSON as `/status`, plus `"err"` if something was
+refused. Switching to LSB/USB loads the SSB patch (about 1 s).
+
+**Presets** come from H-RADIO's own list (`/preset.csv` in its SPIFFS
+partition, edited in H-RADIO's MEMORY menu). The scan firmware mounts that
+partition read-only at start-up, reads the list and unmounts it; a flash
+read-back before and after showed SPIFFS and NVS byte-for-byte unchanged.
+
+**Power.** The ATS25 has no power latch: the slide switch is the only real
+"off". Instead there are two low-power states:
+
+- **Standby**: Si4732 powered down and held in reset, LNA, display and backlight
+  off, Wi-Fi in power-save. Wake it with `/wake`, any tuning command, or a
+  short press on the knob.
+- **Sleep**: as standby, then ESP32 deep sleep with Wi-Fi off. Only the
+  encoder knob wakes it. The ESP32 restarts into the scan firmware and returns
+  to the last station and settings (kept in RTC memory).
+
+**Battery**: GPIO35 through a 1:2 divider (H-RADIO's `batteryInfoPin`). The
+percentage is a rough Li-ion estimate from the voltage, and it reads high while
+charging. `charger` is GPIO36 (`batteryChargePin`), reported raw.
 
 ### Listening without the program
 
@@ -289,8 +367,13 @@ example `nc 192.168.1.30 2525`). `ats25.py term` gives an interactive prompt.
 
 | Command | Reply / effect |
 |---|---|
-| `fm` / `am` | power up the Si4732 in FM or AM mode |
+| `fm` / `am` / `lsb` / `usb` | switch mode (powers up the Si4732; SSB loads the patch) |
 | `t <f>` | tune; FM in 10 kHz units (`10210` = 102.1 MHz), AM in kHz |
+| `f <kHz\|MHz>` | tune like the URL `f=`, switching FM/AM as needed |
+| `bw <kHz\|auto>`, `att <0-37\|auto>`, `lna <0\|1\|auto>`, `bfo <Hz>` | as the URL parameters |
+| `presets`, `p <n\|name>` | list the H-RADIO presets (`PRESET n mode kHz name`), tune one |
+| `bat` | `OK bat <V> <pct>% charger <V> (pin <mV>)` |
+| `standby`, `wake`, `sleep` | power states, see above |
 | `q` | `Q freq rssi snr [mult stereo offset]` |
 | `scan <from> <to> <step> [dwell_ms]` | one `S freq rssi snr ...` line per step, then `END n`; any input aborts |
 | `rds [ms]` | `RDS freq PI PTY complete "PS"` |
@@ -311,7 +394,7 @@ ones after 10 minutes.
 
 | Path | What |
 |---|---|
-| `src/main.c` | firmware: Si4732 driver, commands, Wi-Fi, TCP server, encoder button |
+| `src/main.c` | firmware: Si4732 driver (FM/AM/SSB), commands, Wi-Fi, TCP and HTTP control, encoder button |
 | `src/display.c`, `display.h` | minimal ILI9341 driver for the status screen |
 | `src/audio.c`, `audio.h` | ADC sampling (DMA, 20 kHz) and the HTTP WAV stream |
 | `src/font.h` | 8×16 bitmap font, generated by `tools/mkfont.py` |
@@ -319,12 +402,13 @@ ones after 10 minutes.
 | `tools/scanall.py` | full band scan → station list |
 | `tools/ats25gui.py` | desktop program: remote control, presets, EiBi list, listening |
 | `tools/mkfont.py` | regenerates `src/font.h` (needs Pillow) |
+| `tools/get-ssb-patch.sh` | downloads the SSB patch into `src/ssb_patch.h` (not included, see step 4) |
 | `sdkconfig.defaults` | ESP-IDF settings (no Bluetooth, no NVS use by Wi-Fi) |
 
 ## Not included
 
 This project contains no H-RADIO code and does not touch its activation in any
-way. H-RADIO is made by its own authors (harduino.ru) and must be obtained and
+way. It also does not contain the Si473x SSB patch (see step 4). H-RADIO is made by its own authors (harduino.ru) and must be obtained and
 activated through them.
 
 ## Licence

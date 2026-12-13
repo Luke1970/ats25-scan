@@ -16,6 +16,9 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_adc/adc_continuous.h"
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "esp_wifi.h"
 #include "esp_timer.h"
 #include "lwip/sockets.h"
@@ -119,6 +122,47 @@ int audio_measure(int gpio, int ms, struct audio_stats *st)
 		return -1;
 	st->mean = (int)(sum / st->n);
 	return 0;
+}
+
+/*
+ * Voltage on a pin in mV (ADC1 one-shot, averaged, calibrated), or -1.  ADC1
+ * is shared with the audio stream: while it runs, the last value is returned.
+ */
+int audio_pin_mv(int gpio)
+{
+	static int last = -1;
+	adc_oneshot_unit_handle_t u;
+	adc_oneshot_unit_init_cfg_t uc = { .unit_id = ADC_UNIT_1 };
+	adc_oneshot_chan_cfg_t cc = { .atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT };
+	adc_cali_handle_t cal = NULL;
+	adc_cali_line_fitting_config_t lc = { .unit_id = ADC_UNIT_1, .atten = ADC_ATTEN_DB_12,
+					      .bitwidth = ADC_BITWIDTH_DEFAULT };
+	adc_unit_t unit;
+	adc_channel_t ch;
+	int sum = 0, raw, mv;
+
+	if (!adc_lock || xSemaphoreTake(adc_lock, 0) != pdTRUE)
+		return last;
+	if (adc_oneshot_io_to_channel(gpio, &unit, &ch) != ESP_OK || unit != ADC_UNIT_1 ||
+	    adc_oneshot_new_unit(&uc, &u) != ESP_OK) {
+		xSemaphoreGive(adc_lock);
+		return -1;
+	}
+	adc_oneshot_config_channel(u, ch, &cc);
+	adc_cali_create_scheme_line_fitting(&lc, &cal);
+	for (int i = 0; i < 16; i++) {
+		adc_oneshot_read(u, ch, &raw);
+		sum += raw;
+	}
+	raw = sum / 16;
+	if (!cal || adc_cali_raw_to_voltage(cal, raw, &mv) != ESP_OK)
+		mv = raw * 3300 / 4095;
+	if (cal)
+		adc_cali_delete_scheme_line_fitting(cal);
+	adc_oneshot_del_unit(u);
+	xSemaphoreGive(adc_lock);
+	last = mv;
+	return mv;
 }
 
 /* ---------------------------------------------------------------- HTTP */
